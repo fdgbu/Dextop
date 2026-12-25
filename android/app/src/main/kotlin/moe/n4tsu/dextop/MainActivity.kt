@@ -427,12 +427,15 @@ open class MainActivity : FlutterActivity() {
                 "externalDisplayState" -> result.success(MirrorService.externalDisplayState(this))
                 "setExternalDisplay" -> {
                     val mode = call.argument<String>("mode") ?: "off"
+                    val targetDisplayId = call.argument<Number>("displayId")?.toInt()
                     if (mode !in setOf("off", "external", "mirror", "extend")) {
                         result.error("INVALID_DISPLAY_MODE", moe.n4tsu.dextop.localText("uiUnknownDisplayMode"), null)
                     } else {
-                        getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE).edit()
-                            .putString("flutter.external_display_mode", mode).apply()
-                        MirrorService.setExternalDisplay(mode) { outcome ->
+                        getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE).edit().apply {
+                            putString("flutter.external_display_mode", mode)
+                            if (targetDisplayId != null) putInt("flutter.external_display_target_id", targetDisplayId)
+                        }.apply()
+                        MirrorService.setExternalDisplay(mode, targetDisplayId) { outcome ->
                             result.success(if (outcome == "no_session") "ok" else outcome)
                         }
                     }

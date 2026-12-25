@@ -139,8 +139,20 @@ class DisplaySettingsPage extends StatelessWidget {
   );
 }
 
-/// How a connected external screen shows the Dextop desktop, as in a desktop OS's display
-/// settings: the phone only, the external screen only, duplicated, or extended across both.
+class _ExternalDisplayChoice {
+  const _ExternalDisplayChoice({
+    required this.id,
+    required this.name,
+    required this.screen,
+  });
+
+  final int? id;
+  final String name;
+  final int screen;
+}
+
+/// How connected external screens show the Dextop desktop, as in a desktop OS's display
+/// settings: the phone only, a chosen external screen only, duplicated, or extended across them.
 /// Nothing changes until the user picks here.
 class ExternalDisplayModeCard extends StatefulWidget {
   const ExternalDisplayModeCard({required this.bridge, super.key});
@@ -164,7 +176,7 @@ class _ExternalDisplayModeCardState extends State<ExternalDisplayModeCard> {
   void initState() {
     super.initState();
     load();
-    // Plugging the screen in or starting the desktop shows up while the page is open.
+    // Plugging a screen in or starting the desktop shows up while the page is open.
     monitor = Timer.periodic(const Duration(seconds: 2), (_) {
       if (!busy) load();
     });
@@ -187,10 +199,41 @@ class _ExternalDisplayModeCardState extends State<ExternalDisplayModeCard> {
     });
   }
 
-  Future<void> choose(String mode) async {
+  List<_ExternalDisplayChoice> _externalDisplays() {
+    final raw = state['displays'];
+    if (raw is List && raw.isNotEmpty) {
+      final list = <_ExternalDisplayChoice>[];
+      for (var index = 0; index < raw.length; index++) {
+        final item = raw[index];
+        if (item is Map) {
+          final rawName = item['name']?.toString().trim();
+          list.add(
+            _ExternalDisplayChoice(
+              id: (item['id'] as num?)?.toInt(),
+              name: rawName != null && rawName.isNotEmpty
+                  ? rawName
+                  : t('uiExternalDisplay'),
+              screen: (item['screen'] as num?)?.toInt() ?? (index + 2),
+            ),
+          );
+        }
+      }
+      if (list.isNotEmpty) return list;
+    }
+    final fallbackName = state['name'] as String? ?? t('uiExternalDisplay');
+    final fallbackId = (state['targetDisplayId'] as num?)?.toInt();
+    return [
+      _ExternalDisplayChoice(id: fallbackId, name: fallbackName, screen: 2),
+    ];
+  }
+
+  Future<void> choose(String mode, {int? displayId}) async {
     if (busy) return;
     setState(() => busy = true);
-    final outcome = await widget.bridge.setExternalDisplay(mode);
+    final outcome = await widget.bridge.setExternalDisplay(
+      mode,
+      displayId: displayId,
+    );
     await load();
     if (!mounted) return;
     setState(() => busy = false);
@@ -205,6 +248,14 @@ class _ExternalDisplayModeCardState extends State<ExternalDisplayModeCard> {
     );
   }
 
+  Future<void> chooseModeSelection(String selection) {
+    if (selection.startsWith('external:')) {
+      final displayId = int.tryParse(selection.substring('external:'.length));
+      return choose('external', displayId: displayId);
+    }
+    return choose(selection);
+  }
+
   /// Saves an extended-desktop preference; a running extended desktop takes it at once.
   Future<void> setArrangement(String key, String value) async {
     final preferences = await SharedPreferences.getInstance();
@@ -217,7 +268,13 @@ class _ExternalDisplayModeCardState extends State<ExternalDisplayModeCard> {
       }
     });
     final mode = state['mode'];
-    if (mode == 'extend' || mode == 'external') await choose(mode as String);
+    if (mode == 'extend' || mode == 'external') {
+      final targetDisplayId = (state['targetDisplayId'] as num?)?.toInt();
+      await choose(
+        mode as String,
+        displayId: mode == 'external' ? targetDisplayId : null,
+      );
+    }
   }
 
   Future<void> _pickString(
@@ -225,8 +282,9 @@ class _ExternalDisplayModeCardState extends State<ExternalDisplayModeCard> {
     IconData icon,
     String current,
     Map<String, String> items,
-    ValueChanged<String> onSelected,
-  ) async {
+    ValueChanged<String> onSelected, {
+    Map<String, String> subtitles = const {},
+  }) async {
     final selected = await M3EDialog.show<String>(
       context,
       dialog: Builder(
@@ -244,6 +302,7 @@ class _ExternalDisplayModeCardState extends State<ExternalDisplayModeCard> {
                     groupValue: current,
                     allowReselect: true,
                     title: entry.value,
+                    subtitle: subtitles[entry.key],
                     onChanged: (next) => Navigator.pop(dialogContext, next),
                   ),
               ],
@@ -261,21 +320,52 @@ class _ExternalDisplayModeCardState extends State<ExternalDisplayModeCard> {
     final mode = state['mode'] as String? ?? 'off';
     final running = state['running'] == true;
     final enabled = !busy;
-    final name = state['name'] as String? ?? t('uiExternalDisplay');
-    final modeItems = {
+    final externalDisplays = _externalDisplays();
+    final targetDisplayId = (state['targetDisplayId'] as num?)?.toInt();
+    final modeItems = <String, String>{
       'mirror': t('uiDuplicateTheseDisplays'),
       'extend': t('uiExtendTheseDisplays'),
       'off': t('uiShowOnlyOn1'),
-      'external': t('uiShowOnlyOn2'),
+      for (final display in externalDisplays)
+        display.id != null ? 'external:${display.id}' : 'external':
+            inlineFormat(t('uiShowOnlyOn0'), [display.screen]),
     };
+    final modeSubtitles = <String, String>{
+      'off': t('uiPhone'),
+      for (final display in externalDisplays)
+        display.id != null ? 'external:${display.id}' : 'external':
+            display.name,
+    };
+    final String activeModeKey;
+    if (mode == 'external') {
+      final activeDisplay = externalDisplays.firstWhere(
+        (display) => display.id == targetDisplayId,
+        orElse: () => externalDisplays.first,
+      );
+      activeModeKey = activeDisplay.id != null
+          ? 'external:${activeDisplay.id}'
+          : 'external';
+    } else {
+      activeModeKey = modeItems.containsKey(mode) ? mode : 'off';
+    }
     final phoneItems = {
       'phone': t('uiPhone'),
       'touchpad': t('uiTrackpadAndKeyboard'),
     };
-    final mainItems = {
+    final mainItems = <String, String>{
       '1': t('ui1Phone'),
-      '2': inlineFormat(t('ui20'), [name]),
+      for (final display in externalDisplays)
+        '${display.screen}': inlineFormat(t('ui01Name'), [
+          display.screen,
+          display.name,
+        ]),
     };
+    final activeMain = mainItems.containsKey(main) ? main : '2';
+    final summaryText = [
+      inlineFormat(t('ui01DisplaySummary'), [1, t('uiPhone')]),
+      for (final display in externalDisplays)
+        inlineFormat(t('ui01DisplaySummary'), [display.screen, display.name]),
+    ].join(' / ');
     return Padding(
       padding: const EdgeInsets.only(top: 14),
       child: DextopGroup(
@@ -284,20 +374,21 @@ class _ExternalDisplayModeCardState extends State<ExternalDisplayModeCard> {
             leading: const Icon(M3EIcons.connected_tv_outlined),
             headline: t('uiMultipleDisplays'),
             supportingText: running
-                ? inlineFormat(t('ui1Phone20'), [name])
+                ? summaryText
                 : t('uiAppliesWhenTheDesktopStarts'),
             supportingMaxLines: null,
             enabled: enabled,
             trailing: DextopDropdownButton(
-              label: modeItems[mode] ?? mode,
+              label: modeItems[activeModeKey] ?? mode,
               enabled: enabled,
               onPressed: enabled
                   ? () => _pickString(
                       t('uiMultipleDisplays'),
                       M3EIcons.connected_tv_outlined,
-                      mode,
+                      activeModeKey,
                       modeItems,
-                      choose,
+                      chooseModeSelection,
+                      subtitles: modeSubtitles,
                     )
                   : null,
             ),
@@ -305,9 +396,10 @@ class _ExternalDisplayModeCardState extends State<ExternalDisplayModeCard> {
                 ? () => _pickString(
                     t('uiMultipleDisplays'),
                     M3EIcons.connected_tv_outlined,
-                    mode,
+                    activeModeKey,
                     modeItems,
-                    choose,
+                    chooseModeSelection,
+                    subtitles: modeSubtitles,
                   )
                 : null,
           ),
@@ -351,13 +443,13 @@ class _ExternalDisplayModeCardState extends State<ExternalDisplayModeCard> {
               supportingMaxLines: null,
               enabled: enabled,
               trailing: DextopDropdownButton(
-                label: mainItems[main] ?? main,
+                label: mainItems[activeMain] ?? activeMain,
                 enabled: enabled,
                 onPressed: enabled
                     ? () => _pickString(
                         t('uiMainDisplay'),
                         M3EIcons.monitor_rounded,
-                        main,
+                        activeMain,
                         mainItems,
                         (v) => setArrangement('external_display_main', v),
                       )
@@ -367,7 +459,7 @@ class _ExternalDisplayModeCardState extends State<ExternalDisplayModeCard> {
                   ? () => _pickString(
                       t('uiMainDisplay'),
                       M3EIcons.monitor_rounded,
-                      main,
+                      activeMain,
                       mainItems,
                       (v) => setArrangement('external_display_main', v),
                     )

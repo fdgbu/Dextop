@@ -550,19 +550,25 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
 
         fun activeDisplayId(): Int = instance?.targetDisplayId ?: -1
 
-        /** Shows the desktop on the external screen as the user chose in the app (see setExternalDisplay). */
-        fun setExternalDisplay(mode: String, done: (String) -> Unit) {
+        /** Shows the desktop on the external screen(s) as the user chose in the app (see setExternalDisplay). */
+        fun setExternalDisplay(mode: String, targetDisplayId: Int? = null, done: (String) -> Unit) {
             val service = instance ?: return done("no_session")
-            Handler(Looper.getMainLooper()).post { done(runCatching { service.setExternalDisplay(mode) }.getOrDefault("failed")) }
+            Handler(Looper.getMainLooper()).post {
+                done(runCatching { service.setExternalDisplay(mode, targetDisplayId) }.getOrDefault("failed"))
+            }
         }
 
-        /** Whether an external screen that can take the desktop is connected, and how it is used now. */
-        /** A connected screen the desktop can be shown on, found without a running session. */
-        fun externalOutputDisplay(context: Context): Display? {
+        /** Connected external screens the desktop can be shown on, in display-id order. */
+        fun externalOutputDisplays(context: Context): List<Display> {
             val manager = context.getSystemService(DisplayManager::class.java)
-            return ExternalDisplayDetector(context).snapshot().displayIds.mapNotNull(manager::getDisplay)
-                .firstOrNull { it.flags and Display.FLAG_PRESENTATION != 0 }
+            return ExternalDisplayDetector(context).snapshot().displayIds
+                .mapNotNull(manager::getDisplay)
+                .filter { it.flags and Display.FLAG_PRESENTATION != 0 }
+                .sortedBy { it.displayId }
         }
+
+        /** A connected screen the desktop can be shown on, found without a running session. */
+        fun externalOutputDisplay(context: Context): Display? = externalOutputDisplays(context).firstOrNull()
 
         /** The extended desktop's screens for the arrangement editor, or null when not extended. */
         fun extendedDisplayArrangement(): Map<String, Any>? = instance?.extendedArrangement()
@@ -581,14 +587,28 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
 
         fun externalDisplayState(context: Context): Map<String, Any?> {
             val service = instance
-            val display = externalOutputDisplay(context)
+            val displays = externalOutputDisplays(context)
+            val preferences = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            val mode = service?.activeExternalMode()
+                ?: preferences.getString("flutter.external_display_mode", "off")
+                ?: "off"
+            val savedTargetId = preferences.getInt("flutter.external_display_target_id", -1)
+            val activeTargetId = service?.externalOutputs?.firstOrNull { it.mode == "external" }?.displayId
+                ?: displays.firstOrNull { it.displayId == savedTargetId }?.displayId
+                ?: displays.firstOrNull()?.displayId
             return mapOf(
-                "connected" to (display != null),
-                "name" to display?.name,
+                "connected" to displays.isNotEmpty(),
+                "name" to displays.firstOrNull()?.name,
                 "running" to (active && service != null),
-                "mode" to (service?.externalOutput?.mode ?:
-                    context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-                        .getString("flutter.external_display_mode", "off")),
+                "mode" to mode,
+                "targetDisplayId" to activeTargetId,
+                "displays" to displays.mapIndexed { index, display ->
+                    mapOf(
+                        "id" to display.displayId,
+                        "name" to display.name,
+                        "screen" to (index + 2),
+                    )
+                },
             )
         }
 
@@ -2068,7 +2088,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
             // unlock, recreated the session as a phone desktop that opened on the phone.
             if (autoOnlySession) return
             when (intent?.action) {
-                Intent.ACTION_SCREEN_OFF -> if (externalOutput?.mode == "external") {
+                Intent.ACTION_SCREEN_OFF -> if (activeExternalMode() == "external") {
                     OperationLog.i(this@MirrorService, "ExternalOutput", "phone screen off; the external desktop stays")
                 } else suspendForLockScreen()
                 Intent.ACTION_SCREEN_ON -> waitForConfirmedUnlock(screenLifecycleGeneration)
@@ -3474,7 +3494,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         // Started for an external screen only: the desktop never appears on the phone first.
         externalStartPending = !autoOnlySession &&
             externalDisplayPreference("external_display_mode", "off") == "external" &&
-            externalOutputDisplay() != null
+            externalOutputDisplays().isNotEmpty()
         if (externalStartPending) {
             params.alpha = 0f
             params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
@@ -4889,7 +4909,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
                         kotlin.math.abs(y.max - (targetHeight - 1)) <= 1f
                     if (!matches) {
                         // An extended desktop never matches the phone's touchpad range; go relative at once.
-                        if (attempt < 30 && externalOutput?.mode != "extend") {
+                        if (attempt < 30 && activeExternalMode() != "extend") {
                             scheduleVirtualMouseReadyCheck(generation, profile, attempt + 1)
                         } else {
                             Log.w(logTag, "Xiaomi touchpad viewport does not match desktop; retrying as relative mouse")
@@ -9685,22 +9705,28 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
 
     // region external display output
     /**
-     * Shows the Dextop desktop on a connected external screen, only when the user asks for it
+     * Shows the Dextop desktop on connected external screens, only when the user asks for it
      * from the app ([setExternalDisplay]). On phones whose external display only takes
      * presentations (HyperOS: no desktop windowing, so no app can open there) this is the way
-     * to use it: a full-screen window on that display hosts the desktop's image.
-     * - "external": that window becomes the desktop's host Surface and the desktop takes the
-     *   screen's size; the phone keeps its own input mode.
-     * - "mirror": the phone keeps showing the desktop and the external screen shows it too.
-     * - "extend": one desktop spans both screens side by side (the external one on the side
-     *   chosen in the app); each shows its part, and Plasma treats them as two outputs.
-     * Unplugging the screen returns to the phone alone.
+     * to use it: a full-screen window on each chosen display hosts the desktop's image.
+     * - "external": that display's window becomes the desktop's host Surface and the desktop takes
+     *   the screen's size; the phone keeps its own input mode.
+     * - "mirror": the phone keeps showing the desktop and every external screen shows it too.
+     * - "extend": one desktop spans the phone and every connected external screen; each shows its
+     *   part, and Plasma treats them as separate outputs.
+     * Unplugging a screen updates or returns to the remaining displays.
      */
-    private var externalOutput: ExternalOutput? = null
-    private val externalBackend by lazy {
-        DisplayMirrorBackend(this, contentResolver, getSystemService(DisplayManager::class.java),
-            privilegedAccess, desktopEnvironment)
-    }
+    private val externalOutputs = mutableListOf<ExternalOutput>()
+    private var externalPhoneSurface: SurfaceView? = null
+    private var externalPhoneConfig: Config? = null
+    private var extendedPhoneConfig: Config? = null
+
+    private fun newExternalBackend() = DisplayMirrorBackend(
+        this, contentResolver, getSystemService(DisplayManager::class.java),
+        privilegedAccess, desktopEnvironment
+    )
+
+    private fun activeExternalMode(): String? = externalOutputs.firstOrNull()?.mode
 
     private inner class ExternalOutput(
         val mode: String,
@@ -9710,30 +9736,28 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         val surface: SurfaceView,
         val phoneSurface: SurfaceView,
         val phoneConfig: Config,
+        val backend: DisplayMirrorBackend,
+        var region: Rect? = null,
+        var cursor: CursorView? = null,
     ) : SurfaceHolder.Callback {
-        override fun surfaceCreated(holder: SurfaceHolder) = attachExternalMirror()
-        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = attachExternalMirror()
-        override fun surfaceDestroyed(holder: SurfaceHolder) = externalBackend.releaseLayer()
+        override fun surfaceCreated(holder: SurfaceHolder) = attachExternalMirror(this)
+        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = attachExternalMirror(this)
+        override fun surfaceDestroyed(holder: SurfaceHolder) = backend.releaseLayer()
     }
 
-    /** The external screen that can take the desktop, if one is connected. */
-    private fun externalOutputDisplay(): Display? = externalOutputDisplay(this)
+    /** The external screens that can take the desktop, in display-id order. */
+    private fun externalOutputDisplays(): List<Display> = externalOutputDisplays(this)
 
-    /** In "extend": the parts of the desktop the phone and the external screen show. */
+    /** In "extend": the part of the desktop the phone shows. */
     private var phoneRegion: Rect? = null
-    private var externalRegion: Rect? = null
     /** In "extend": the desktop's density, that of the main screen (see [arrangeExtended]). */
     private var extendedDensity: Int? = null
-    private var externalCursor: CursorView? = null
 
     /** The part of the desktop (in its own pixels) that [view] shows. */
     private fun regionFor(view: View?): RectF {
-        val output = externalOutput
-        val region = when {
-            output == null -> null
-            view === output.surface -> externalRegion
-            else -> phoneRegion
-        }
+        if (externalOutputs.isEmpty()) return RectF(0f, 0f, targetWidth.toFloat(), targetHeight.toFloat())
+        val match = externalOutputs.firstOrNull { it.surface === view }
+        val region = if (match != null) match.region else phoneRegion
         return region?.let(::RectF) ?: RectF(0f, 0f, targetWidth.toFloat(), targetHeight.toFloat())
     }
 
@@ -9759,7 +9783,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
 
     /** Applies a changed display scale to the desktop on the external screen. */
     private fun reapplyExternalScale() {
-        val output = externalOutput?.takeIf { it.mode == "external" } ?: return
+        val output = externalOutputs.firstOrNull { it.mode == "external" } ?: return
         val display = getSystemService(DisplayManager::class.java).getDisplay(output.displayId) ?: return
         val metrics = android.util.DisplayMetrics().also {
             @Suppress("DEPRECATION") display.getRealMetrics(it)
@@ -9771,82 +9795,139 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
     }
 
     /** The user's choice from the app: "off", "external", "mirror" or "extend". */
-    fun setExternalDisplay(mode: String): String {
+    fun setExternalDisplay(mode: String, requestedDisplayId: Int? = null): String {
         require(mode in setOf("off", "external", "mirror", "extend"))
         if (!active || autoOnlySession || targetDisplayId < 0 || surfaceView == null) return "no_session"
         // The next session (or the next time the screen is plugged in) starts the same way.
-        getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE).edit()
-            .putString("flutter.external_display_mode", mode).apply()
-        if (mode == "extend" && externalOutput?.mode == "extend") {
+        getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE).edit().apply {
+            putString("flutter.external_display_mode", mode)
+            if (requestedDisplayId != null) putInt("flutter.external_display_target_id", requestedDisplayId)
+        }.apply()
+        if (mode == "off") {
+            hideAllExternalOutputs("user")
+            return "ok"
+        }
+        val displays = externalOutputDisplays()
+        if (displays.isEmpty()) {
+            hideAllExternalOutputs("no_display")
+            return "no_display"
+        }
+        if (mode == "external") {
+            val preferredId = requestedDisplayId
+                ?: getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
+                    .getInt("flutter.external_display_target_id", -1)
+            val target = if (requestedDisplayId != null) {
+                displays.firstOrNull { it.displayId == requestedDisplayId } ?: return "no_display"
+            } else {
+                displays.firstOrNull { it.displayId == preferredId } ?: displays.first()
+            }
+            val current = externalOutputs.singleOrNull()
+            if (current != null && current.mode == "external" && current.displayId == target.displayId) {
+                applyExternalPhoneRole(current)
+                return "ok"
+            }
+            val keepPhoneHost = current != null && current.mode == "external"
+            hideAllExternalOutputs("user", restorePhone = !keepPhoneHost)
+            return if (showExternalOutputs(listOf(target), "external")) "ok" else "failed"
+        }
+        val currentIds = externalOutputs.map { it.displayId }
+        val targetIds = displays.map { it.displayId }
+        if (mode == "extend" && activeExternalMode() == "extend" && currentIds == targetIds) {
             rearrangeExtended()
             return "ok"
         }
-        if (mode == "external" && externalOutput?.mode == "external") {
-            externalOutput?.let(::applyExternalPhoneRole)
+        if (mode == "mirror" && activeExternalMode() == "mirror" && currentIds == targetIds) {
             return "ok"
         }
-        externalOutput?.let { hideExternalOutput("user") }
-        if (mode == "off") return "ok"
-        val display = externalOutputDisplay() ?: return "no_display"
-        return if (showExternalOutput(display, mode)) "ok" else "failed"
+        val keepExtendedConfig = activeExternalMode() == "extend" && mode == "extend"
+        hideAllExternalOutputs("user", restorePhone = !keepExtendedConfig)
+        return if (showExternalOutputs(displays, mode)) "ok" else "failed"
     }
 
-    private fun showExternalOutput(display: Display, mode: String): Boolean {
-        val phone = surfaceView ?: return false
+    private fun showExternalOutputs(displays: List<Display>, mode: String): Boolean {
+        val phone = externalPhoneSurface ?: surfaceView ?: return false
+        val phoneConfig = when (mode) {
+            "external" -> externalPhoneConfig ?: Config(targetWidth, targetHeight, density, secureDisplay, showSystemDecorations)
+            "extend" -> extendedPhoneConfig ?: Config(targetWidth, targetHeight, density, secureDisplay, showSystemDecorations)
+            else -> Config(targetWidth, targetHeight, density, secureDisplay, showSystemDecorations)
+        }
         return runCatching {
-            val context = createDisplayContext(display)
-            val manager = context.getSystemService(WindowManager::class.java)
-            val surface = SurfaceView(context).apply {
-                // Physical mice on the external screen act on the desktop like the phone's surface.
-                setOnGenericMotionListener { _, event -> handlePhysicalMouseEvent(event, this) }
-                setOnHoverListener { _, event -> handlePhysicalMouseEvent(event, this) }
+            val metricsList = displays.map { display ->
+                android.util.DisplayMetrics().also {
+                    @Suppress("DEPRECATION") display.getRealMetrics(it)
+                }
             }
-            val frame = FrameLayout(context).apply {
-                setBackgroundColor(Color.BLACK)
-                addView(surface, FrameLayout.LayoutParams(-1, -1))
+            val outputs = displays.map { display ->
+                val context = createDisplayContext(display)
+                val manager = context.getSystemService(WindowManager::class.java)
+                val surface = SurfaceView(context).apply {
+                    // Physical mice on the external screen act on the desktop like the phone's surface.
+                    setOnGenericMotionListener { _, event -> handlePhysicalMouseEvent(event, this) }
+                    setOnHoverListener { _, event -> handlePhysicalMouseEvent(event, this) }
+                }
+                val frame = FrameLayout(context).apply {
+                    setBackgroundColor(Color.BLACK)
+                    addView(surface, FrameLayout.LayoutParams(-1, -1))
+                }
+                ExternalOutput(
+                    mode = mode,
+                    displayId = display.displayId,
+                    windowManager = manager,
+                    frame = frame,
+                    surface = surface,
+                    phoneSurface = phone,
+                    phoneConfig = phoneConfig,
+                    backend = newExternalBackend(),
+                )
             }
-            val params = WindowManager.LayoutParams(
-                -1, -1,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                    WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
-                PixelFormat.OPAQUE,
-            ).apply {
-                gravity = Gravity.TOP or Gravity.START
-                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-                fitInsetsTypes = 0
-                title = "Dextop External"
-            }
-            val output = ExternalOutput(mode, display.displayId, manager, frame, surface, phone,
-                Config(targetWidth, targetHeight, density, secureDisplay, showSystemDecorations))
-            externalOutput = output
-            val metrics = android.util.DisplayMetrics().also {
-                @Suppress("DEPRECATION") display.getRealMetrics(it)
-            }
+            externalOutputs.addAll(outputs)
             if (mode == "external") {
+                val output = outputs.single()
+                externalPhoneSurface = phone
+                externalPhoneConfig = phoneConfig
                 // The external window becomes the host Surface; the phone's stops driving the desktop.
                 phone.holder.removeCallback(this)
                 releaseMirror()
-                surfaceView = surface
-                surface.holder.addCallback(this)
+                surfaceView = output.surface
+                output.surface.holder.addCallback(this)
             } else {
-                surface.holder.addCallback(output)
+                outputs.forEach { it.surface.holder.addCallback(it) }
             }
             if (mode == "extend") {
-                arrangeExtended(output, metrics)
-                externalCursor = CursorView(context).also { cursor ->
-                    cursor.visibility = cursorView?.visibility ?: View.GONE
-                    frame.addView(cursor, FrameLayout.LayoutParams(-1, -1))
+                extendedPhoneConfig = phoneConfig
+                arrangeExtended(outputs, metricsList)
+                outputs.forEach { output ->
+                    val context = output.frame.context
+                    output.cursor = CursorView(context).also { cursor ->
+                        cursor.visibility = cursorView?.visibility ?: View.GONE
+                        output.frame.addView(cursor, FrameLayout.LayoutParams(-1, -1))
+                    }
                 }
             }
-            manager.addView(frame, params)
+            outputs.forEachIndexed { index, output ->
+                val params = WindowManager.LayoutParams(
+                    -1, -1,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                        WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                    PixelFormat.OPAQUE,
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    fitInsetsTypes = 0
+                    title = if (index == 0) "Dextop External" else "Dextop External ${index + 1}"
+                }
+                output.windowManager.addView(output.frame, params)
+            }
             updateCursorPosition()
             when (mode) {
                 // The desktop takes the external screen's size and pixel density.
                 "external" -> {
+                    val metrics = metricsList.single()
+                    val output = outputs.single()
                     runCatching {
                         resizeActiveDisplay(Config(metrics.widthPixels and -2, metrics.heightPixels and -2,
                             externalDensityFor(metrics), secureDisplay, showSystemDecorations), "external display")
@@ -9863,27 +9944,34 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
                     applyDesktopOutputs()
                 }
             }
-            OperationLog.i(this, "ExternalOutput", "desktop $mode on display=${display.displayId}")
+            OperationLog.i(this, "ExternalOutput", "desktop $mode on displays=${displays.map { it.displayId }}")
         }.onFailure { error ->
             OperationLog.e(this, "ExternalOutput", "external display output failed", error)
-            hideExternalOutput("failed")
+            hideAllExternalOutputs("failed")
         }.isSuccess
     }
 
-    /** Mirror and extend: the external window shows the desktop, or its part of it. */
-    private fun attachExternalMirror() {
-        val output = externalOutput?.takeIf { it.mode == "mirror" || it.mode == "extend" } ?: return
+    /** Mirror and extend: an external window shows the desktop, or its part of it. */
+    private fun attachExternalMirror(output: ExternalOutput) {
+        if (output.mode != "mirror" && output.mode != "extend") return
         val surface = output.surface
         if (!surface.holder.surface.isValid || surface.width <= 0 || targetDisplayId < 0) return
         runCatching {
-            externalBackend.attach(targetDisplayId, surface, surface.width, surface.height,
+            output.backend.attach(targetDisplayId, surface, surface.width, surface.height,
                 targetWidth, targetHeight, density, configuredMirrorStrategyOverride(), rebuild = true,
-                crop = if (output.mode == "extend") externalRegion else null)
-        }.onFailure { OperationLog.e(this, "ExternalOutput", "external mirror failed", it) }
+                crop = if (output.mode == "extend") output.region else null)
+        }.onFailure { OperationLog.e(this, "ExternalOutput", "external mirror failed display=${output.displayId}", it) }
+    }
+
+    private fun attachExternalMirrors() {
+        externalOutputs.forEach(::attachExternalMirror)
     }
 
     private fun externalDisplayPreference(key: String, fallback: String): String =
         getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE).getString("flutter.$key", fallback) ?: fallback
+
+    private fun extendedMainScreen(totalScreens: Int): Int =
+        (externalDisplayPreference("external_display_main", "2").toIntOrNull() ?: 2).coerceIn(1, totalScreens.coerceAtLeast(1))
 
     /** A screen's size in the desktop at its "scale" percentage (100 = [base] as is). */
     private fun extendedScreenSize(base: Point, screen: Int): Point {
@@ -9892,30 +9980,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         return Point((base.x * 100f / percent).roundToInt() and -2, (base.y * 100f / percent).roundToInt() and -2)
     }
 
-    /**
-     * Places each screen's part of the desktop, as arranged in the app: the external screen
-     * touches one side of the phone's ("external_display_position": left/right/top/bottom),
-     * shifted along it by "external_display_along" desktop pixels. Each part is as large as
-     * its screen at its own scale, so both screens show the desktop at their own size; the
-     * desktop is the box around both (any corner outside them shows nothing).
-     */
-    private fun arrangeExtended(output: ExternalOutput, metrics: android.util.DisplayMetrics) {
-        // The desktop has one density: the main screen's, so that screen shows it pixel for
-        // pixel. With the phone's density on a lower-density external main screen, its part
-        // was drawn enlarged and shrunk to fit, and Linux apps (which do not scale their
-        // widgets with the density as Android apps do) came out tiny there.
-        val phoneDensity = output.phoneConfig.density
-        // At 100 % the external screen looks as it does when it shows the desktop alone.
-        val externalDensity = externalDensityFor(metrics)
-        val desktopDensity = if (externalDisplayPreference("external_display_main", "2") == "1") phoneDensity
-            else externalDensity
-        extendedDensity = desktopDensity
-        val phone = extendedScreenSize(Point(
-            (output.phoneConfig.width * desktopDensity / phoneDensity.toFloat()).roundToInt(),
-            (output.phoneConfig.height * desktopDensity / phoneDensity.toFloat()).roundToInt()), 1)
-        val external = extendedScreenSize(Point(
-            (metrics.widthPixels * desktopDensity / externalDensity.toFloat()).roundToInt(),
-            (metrics.heightPixels * desktopDensity / externalDensity.toFloat()).roundToInt()), 2)
+    private fun defaultSecondScreenRect(phone: Point, external: Point): Rect {
         val side = externalDisplayPreference("external_display_position", "right")
         val vertical = side == "top" || side == "bottom"
         // At least a quarter of the shorter shared edge stays in contact, so the pointer can cross.
@@ -9923,47 +9988,114 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         val along = (externalDisplayPreference("external_display_along", "0").toIntOrNull() ?: 0).coerceIn(
             -(if (vertical) external.x else external.y) + contact,
             (if (vertical) phone.x else phone.y) - contact)
-        val externalRect = when (side) {
+        return when (side) {
             "left" -> Rect(-external.x, along, 0, along + external.y)
             "top" -> Rect(along, -external.y, along + external.x, 0)
             "bottom" -> Rect(along, phone.y, along + external.x, phone.y + external.y)
             else -> Rect(phone.x, along, phone.x + external.x, along + external.y)
         }
-        val phoneRect = Rect(0, 0, phone.x, phone.y)
-        val dx = -minOf(0, externalRect.left)
-        val dy = -minOf(0, externalRect.top)
-        phoneRect.offset(dx, dy)
-        externalRect.offset(dx, dy)
-        phoneRegion = phoneRect
-        externalRegion = externalRect
     }
 
-    /** The extended desktop: the box around both screens' parts. */
+    /**
+     * Places each screen's part of the desktop, as arranged in the app: each part is as large as
+     * its screen at its own scale, so all screens show the desktop at their own size; the desktop
+     * is the bounding box around all of them (any corner outside them shows nothing).
+     */
+    private fun arrangeExtended(outputs: List<ExternalOutput>, metricsList: List<android.util.DisplayMetrics>) {
+        // The desktop has one density: the main screen's, so that screen shows it pixel for
+        // pixel. With the phone's density on a lower-density external main screen, its part
+        // was drawn enlarged and shrunk to fit, and Linux apps (which do not scale their
+        // widgets with the density as Android apps do) came out tiny there.
+        val phoneConfig = outputs.first().phoneConfig
+        val phoneDensity = phoneConfig.density
+        val mainScreen = extendedMainScreen(1 + outputs.size)
+        val desktopDensity = if (mainScreen == 1) phoneDensity
+            else externalDensityFor(metricsList[mainScreen - 2])
+        extendedDensity = desktopDensity
+        val phone = extendedScreenSize(Point(
+            (phoneConfig.width * desktopDensity / phoneDensity.toFloat()).roundToInt(),
+            (phoneConfig.height * desktopDensity / phoneDensity.toFloat()).roundToInt()), 1)
+        val extSizes = outputs.indices.map { index ->
+            val metrics = metricsList[index]
+            val extDensity = externalDensityFor(metrics)
+            extendedScreenSize(Point(
+                (metrics.widthPixels * desktopDensity / extDensity.toFloat()).roundToInt(),
+                (metrics.heightPixels * desktopDensity / extDensity.toFloat()).roundToInt()), index + 2)
+        }
+        val phoneRect = Rect(0, 0, phone.x, phone.y)
+        val extRects = mutableListOf<Rect>()
+        if (outputs.size == 1) {
+            extRects += defaultSecondScreenRect(phone, extSizes.first())
+        } else {
+            val savedPositions = runCatching {
+                val raw = externalDisplayPreference("external_display_positions", "")
+                if (raw.isBlank()) null else JSONObject(raw)
+            }.getOrNull()
+            val placed = mutableListOf(phoneRect)
+            outputs.indices.forEach { index ->
+                val size = extSizes[index]
+                val saved = savedPositions?.optJSONObject((index + 2).toString())
+                var rect = when {
+                    saved != null -> {
+                        val x = saved.optDouble("x", Double.NaN)
+                        val y = saved.optDouble("y", Double.NaN)
+                        if (!x.isNaN() && !y.isNaN()) {
+                            Rect(x.roundToInt(), y.roundToInt(), x.roundToInt() + size.x, y.roundToInt() + size.y)
+                        } else null
+                    }
+                    index == 0 -> defaultSecondScreenRect(phone, size)
+                    else -> null
+                }
+                if (rect == null) {
+                    val rightEdge = placed.maxOf { it.right }
+                    rect = Rect(rightEdge, 0, rightEdge + size.x, size.y)
+                }
+                while (placed.any { Rect.intersects(it, rect) }) {
+                    val blocker = placed.first { Rect.intersects(it, rect) }
+                    rect.offsetTo(blocker.right, rect.top)
+                }
+                placed += rect
+                extRects += rect
+            }
+        }
+        val dx = -minOf(phoneRect.left, extRects.minOfOrNull { it.left } ?: 0)
+        val dy = -minOf(phoneRect.top, extRects.minOfOrNull { it.top } ?: 0)
+        phoneRect.offset(dx, dy)
+        extRects.forEach { it.offset(dx, dy) }
+        phoneRegion = phoneRect
+        outputs.forEachIndexed { index, output -> output.region = extRects[index] }
+    }
+
+    /** The extended desktop: the box around all screens' parts. */
     private fun extendedDesktopConfig(): Config {
         val phone = phoneRegion ?: return Config(targetWidth, targetHeight, density, secureDisplay, showSystemDecorations)
-        val external = externalRegion ?: phone
-        val box = Rect(phone).apply { union(external) }
+        val box = Rect(phone)
+        externalOutputs.mapNotNull { it.region }.forEach { box.union(it) }
         return Config(box.right and -2, box.bottom and -2,
-            extendedDensity ?: externalOutput?.phoneConfig?.density ?: density,
+            extendedDensity ?: extendedPhoneConfig?.density ?: externalOutputs.firstOrNull()?.phoneConfig?.density ?: density,
             secureDisplay, showSystemDecorations)
     }
 
     /** The arrangement, a scale or the main display changed while extended. */
     private fun rearrangeExtended() {
-        val output = externalOutput?.takeIf { it.mode == "extend" } ?: return
-        val display = getSystemService(DisplayManager::class.java).getDisplay(output.displayId) ?: return
-        val metrics = android.util.DisplayMetrics().also {
-            @Suppress("DEPRECATION") display.getRealMetrics(it)
+        val outputs = externalOutputs.filter { it.mode == "extend" }
+        if (outputs.isEmpty()) return
+        val manager = getSystemService(DisplayManager::class.java)
+        val metricsList = outputs.map { output ->
+            val display = manager.getDisplay(output.displayId) ?: return
+            android.util.DisplayMetrics().also {
+                @Suppress("DEPRECATION") display.getRealMetrics(it)
+            }
         }
-        arrangeExtended(output, metrics)
+        arrangeExtended(outputs, metricsList)
         runCatching { resizeActiveDisplay(extendedDesktopConfig(), "extended desktop rearranged") }
             .onFailure { OperationLog.e(this, "ExternalOutput", "extended rearrange resize failed", it) }
         releaseMirror()
         surfaceView?.takeIf { it.width > 0 }?.let { reattachExistingDisplay(it.width, it.height) }
-        attachExternalMirror()
+        attachExternalMirrors()
         applyDesktopOutputs()
         updateCursorPosition()
-        OperationLog.i(this, "ExternalOutput", "extended desktop rearranged phone=$phoneRegion external=$externalRegion")
+        OperationLog.i(this, "ExternalOutput", "extended desktop rearranged phone=$phoneRegion external=${outputs.map { it.region }}")
     }
 
     /**
@@ -9971,11 +10103,12 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
      * (which these phones do not apply to the pointer): one entry per screen, in desktop pixels.
      */
     fun extendedArrangement(): Map<String, Any>? {
-        val output = externalOutput?.takeIf { it.mode == "extend" } ?: return null
+        val outputs = externalOutputs.filter { it.mode == "extend" }
+        if (outputs.isEmpty()) return null
         val phone = phoneRegion ?: return null
-        val external = externalRegion ?: return null
+        if (outputs.any { it.region == null }) return null
         val manager = getSystemService(DisplayManager::class.java)
-        val phoneMain = externalDisplayPreference("external_display_main", "2") == "1"
+        val mainScreen = extendedMainScreen(1 + outputs.size)
         fun screen(screen: Int, displayId: Int, region: Rect, primary: Boolean): Map<String, Any> {
             val display = manager.getDisplay(displayId)
             val metrics = android.util.DisplayMetrics().also {
@@ -10005,49 +10138,67 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
                 "scalePercents" to EXTENDED_SCALES,
             )
         }
+        val displays = buildList {
+            add(screen(1, Display.DEFAULT_DISPLAY, phone, mainScreen == 1))
+            outputs.forEachIndexed { index, output ->
+                val screenNumber = index + 2
+                add(screen(screenNumber, output.displayId, output.region!!, mainScreen == screenNumber))
+            }
+        }
         return linkedMapOf(
             "supported" to true,
             "extended" to true,
-            "displays" to listOf(
-                screen(1, Display.DEFAULT_DISPLAY, phone, phoneMain),
-                screen(2, output.displayId, external, !phoneMain),
-            ),
+            "displays" to displays,
         )
     }
 
-    /** Takes positions from the arrangement editor: where the external screen touches the phone's. */
+    /** Takes positions from the arrangement editor: where each external screen sits relative to the phone. */
     fun arrangeExtendedFromEditor(positions: Map<*, *>): Boolean {
-        val output = externalOutput?.takeIf { it.mode == "extend" } ?: return false
+        val outputs = externalOutputs.filter { it.mode == "extend" }
+        if (outputs.isEmpty()) return false
         val phone = phoneRegion ?: return false
-        val external = externalRegion ?: return false
         fun position(id: Int): PointF? = (positions["$id"] as? Map<*, *>)?.let {
             PointF((it["x"] as? Number)?.toFloat() ?: return null, (it["y"] as? Number)?.toFloat() ?: return null)
         }
         val p = position(Display.DEFAULT_DISPLAY) ?: return false
-        val e = position(output.displayId) ?: return false
-        val x = (e.x - p.x).roundToInt()
-        val y = (e.y - p.y).roundToInt()
-        val (side, along) = when {
-            x >= phone.width() - 1 -> "right" to y
-            x + external.width() <= 1 -> "left" to y
-            y >= phone.height() - 1 -> "bottom" to x
-            else -> "top" to x
+        val extPositions = outputs.map { output -> position(output.displayId) ?: return false }
+        val editor = getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE).edit()
+        if (outputs.size == 1) {
+            val external = outputs.first().region ?: return false
+            val e = extPositions.first()
+            val x = (e.x - p.x).roundToInt()
+            val y = (e.y - p.y).roundToInt()
+            val (side, along) = when {
+                x >= phone.width() - 1 -> "right" to y
+                x + external.width() <= 1 -> "left" to y
+                y >= phone.height() - 1 -> "bottom" to x
+                else -> "top" to x
+            }
+            editor.putString("flutter.external_display_position", side)
+                .putString("flutter.external_display_along", along.toString())
         }
-        getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE).edit()
-            .putString("flutter.external_display_position", side)
-            .putString("flutter.external_display_along", along.toString())
-            .apply()
+        val saved = JSONObject()
+        extPositions.forEachIndexed { index, pos ->
+            saved.put((index + 2).toString(), JSONObject().apply {
+                put("x", (pos.x - p.x).toDouble())
+                put("y", (pos.y - p.y).toDouble())
+            })
+        }
+        editor.putString("flutter.external_display_positions", saved.toString()).apply()
         rearrangeExtended()
         return true
     }
 
     /** A screen's scale (percent, 100 = recommended) on the extended desktop. */
     fun setExtendedScale(displayId: Int, percent: Int): Boolean {
-        val output = externalOutput?.takeIf { it.mode == "extend" } ?: return false
-        val screen = when (displayId) {
-            Display.DEFAULT_DISPLAY -> 1
-            output.displayId -> 2
-            else -> return false
+        val outputs = externalOutputs.filter { it.mode == "extend" }
+        if (outputs.isEmpty()) return false
+        val screen = if (displayId == Display.DEFAULT_DISPLAY) {
+            1
+        } else {
+            val index = outputs.indexOfFirst { it.displayId == displayId }
+            if (index < 0) return false
+            index + 2
         }
         getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE).edit()
             .putString("flutter.external_display_scale_$screen",
@@ -10059,44 +10210,70 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
 
     /** Tells Dextop's window manager where each screen is: the main one (its taskbar) first. */
     private fun applyDesktopOutputs() {
-        val phoneMain = externalDisplayPreference("external_display_main", "2") == "1"
-        val outputs = if (phoneMain) listOfNotNull(phoneRegion, externalRegion) else listOfNotNull(externalRegion, phoneRegion)
-        plasmaShell?.setOutputs(outputs)
+        val regions = buildList<Rect> {
+            phoneRegion?.let(::add)
+            externalOutputs.mapNotNull { it.region }.forEach(::add)
+        }
+        if (regions.isEmpty()) return
+        val mainIndex = (extendedMainScreen(regions.size) - 1).coerceIn(0, regions.lastIndex)
+        val ordered = buildList {
+            add(regions[mainIndex])
+            regions.forEachIndexed { index, rect -> if (index != mainIndex) add(rect) }
+        }
+        plasmaShell?.setOutputs(ordered)
     }
 
-    private fun hideExternalOutput(reason: String) {
-        val output = externalOutput ?: return
-        externalOutput = null
-        output.surface.holder.removeCallback(output)
-        externalBackend.releaseLayer()
-        if (output.mode == "external") {
-            output.surface.holder.removeCallback(this)
-            releaseMirror()
+    private fun hideAllExternalOutputs(reason: String, restorePhone: Boolean = true) {
+        val outputs = externalOutputs.toList()
+        if (outputs.isEmpty() && externalPhoneSurface == null && extendedPhoneConfig == null) return
+        externalOutputs.clear()
+        val modes = outputs.map { it.mode }.toSet()
+        outputs.forEach { output ->
+            output.surface.holder.removeCallback(output)
+            output.backend.releaseLayer()
+            if (output.mode == "external") {
+                output.surface.holder.removeCallback(this)
+            }
+            runCatching { output.windowManager.removeView(output.frame) }
         }
-        runCatching { output.windowManager.removeView(output.frame) }
-        externalCursor = null
-        if (output.mode == "external") releaseExternalPhoneRole(output)
-        if (output.mode == "external") {
-            if (surfaceView === output.surface) surfaceView = output.phoneSurface
-            runCatching { resizeActiveDisplay(output.phoneConfig, "external display removed") }
-            val phone = output.phoneSurface
-            phone.holder.addCallback(this)
-            if (phone.holder.surface.isValid) surfaceCreated(phone.holder)
+        if ("external" in modes) releaseMirror()
+        if (restorePhone && (externalPhoneSurface != null || "external" in modes)) {
+            val phone = externalPhoneSurface ?: outputs.firstOrNull { it.mode == "external" }?.phoneSurface
+            val phoneConfig = externalPhoneConfig ?: outputs.firstOrNull { it.mode == "external" }?.phoneConfig
+            externalPhoneSurface = null
+            externalPhoneConfig = null
+            outputs.firstOrNull()?.let { releaseExternalPhoneRole(it) } ?: run {
+                when (externalPhoneRole) {
+                    "phone" -> setPhoneFreeForExternalOutput(false)
+                    "touchpad" -> if (laptopModeActive) setLaptopMode(false)
+                }
+                externalInputDeck = false
+                externalPhoneRole = null
+            }
+            if (phone != null) {
+                if (outputs.any { surfaceView === it.surface }) surfaceView = phone
+                phoneConfig?.let { runCatching { resizeActiveDisplay(it, "external display removed") } }
+                phone.holder.addCallback(this)
+                if (phone.holder.surface.isValid) surfaceCreated(phone.holder)
+            }
         }
-        if (output.mode == "extend") {
+        if (restorePhone && (extendedPhoneConfig != null || "extend" in modes)) {
+            val phoneConfig = extendedPhoneConfig ?: outputs.firstOrNull { it.mode == "extend" }?.phoneConfig
+            extendedPhoneConfig = null
             phoneRegion = null
-            externalRegion = null
             extendedDensity = null
             releaseMirror()
-            runCatching { resizeActiveDisplay(output.phoneConfig, "extended desktop ended") }
-                .onFailure { OperationLog.e(this, "ExternalOutput", "extended desktop shrink failed", it) }
+            phoneConfig?.let { config ->
+                runCatching { resizeActiveDisplay(config, "extended desktop ended") }
+                    .onFailure { OperationLog.e(this, "ExternalOutput", "extended desktop shrink failed", it) }
+            }
             plasmaShell?.setOutputs(emptyList())
             surfaceView?.takeIf { it.width > 0 }?.let { reattachExistingDisplay(it.width, it.height) }
             cursorX = cursorX.coerceIn(0f, targetWidth - 1f)
             cursorY = cursorY.coerceIn(0f, targetHeight - 1f)
             updateCursorPosition()
         }
-        OperationLog.i(this, "ExternalOutput", "external output ${output.mode} ended reason=$reason")
+        OperationLog.i(this, "ExternalOutput", "external outputs $modes ended reason=$reason")
     }
     // endregion
 
@@ -10164,20 +10341,32 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         }
     }
 
-    /** The external screen last chosen in the app, tried once per connected screen. */
-    private var externalAutoAttemptedFor = -1
+    /** The external screen set last chosen in the app, tried once per connected set. */
+    private var externalAutoAttemptedIds: Set<Int> = emptySet()
 
-    /** Shows the desktop on a connected external screen as last chosen ("extend", "mirror", "external"). */
+    /** Shows the desktop on connected external screens as last chosen ("extend", "mirror", "external"). */
     private fun restoreExternalDisplayMode(reason: String) {
-        if (!active || autoOnlySession || externalOutput != null || targetDisplayId < 0 || surfaceView == null) return
-        val display = externalOutputDisplay() ?: run { externalAutoAttemptedFor = -1; return }
-        if (display.displayId == externalAutoAttemptedFor) return
+        if (!active || autoOnlySession || externalOutputs.isNotEmpty() || targetDisplayId < 0 || surfaceView == null) return
+        val displays = externalOutputDisplays()
+        if (displays.isEmpty()) {
+            externalAutoAttemptedIds = emptySet()
+            return
+        }
+        val ids = displays.map { it.displayId }.toSet()
+        if (ids == externalAutoAttemptedIds) return
         val mode = externalDisplayPreference("external_display_mode", "off")
         if (mode !in setOf("extend", "mirror", "external")) return
-        externalAutoAttemptedFor = display.displayId
-        val shown = showExternalOutput(display, mode)
+        externalAutoAttemptedIds = ids
+        val targets = if (mode == "external") {
+            val preferredId = getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
+                .getInt("flutter.external_display_target_id", -1)
+            listOf(displays.firstOrNull { it.displayId == preferredId } ?: displays.first())
+        } else {
+            displays
+        }
+        val shown = showExternalOutputs(targets, mode)
         revealPhoneWindow()
-        OperationLog.i(this, "ExternalOutput", "restored $mode on display=${display.displayId} shown=$shown reason=$reason")
+        OperationLog.i(this, "ExternalOutput", "restored $mode on displays=${targets.map { it.displayId }} shown=$shown reason=$reason")
     }
 
     /** The phone window was hidden while the session started for an external screen only. */
@@ -10196,11 +10385,30 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
 
     private fun refreshExternalDisplayState() {
         root?.post {
-            externalOutput?.let { output ->
-                if (getSystemService(DisplayManager::class.java).getDisplay(output.displayId) == null) hideExternalOutput("unplugged")
+            val currentOutputs = externalOutputs.toList()
+            if (currentOutputs.isNotEmpty()) {
+                val currentMode = activeExternalMode()
+                val connectedDisplays = externalOutputDisplays()
+                val connectedIds = connectedDisplays.map { it.displayId }.toSet()
+                if (currentMode == "external") {
+                    if (currentOutputs.first().displayId !in connectedIds) {
+                        hideAllExternalOutputs("unplugged")
+                    }
+                } else if (currentMode == "mirror" || currentMode == "extend") {
+                    val currentIds = currentOutputs.map { it.displayId }.toSet()
+                    if (connectedDisplays.isEmpty()) {
+                        hideAllExternalOutputs("unplugged")
+                    } else if (currentIds != connectedIds) {
+                        val keepExtend = currentMode == "extend"
+                        hideAllExternalOutputs("displays_changed", restorePhone = !keepExtend)
+                        if (!showExternalOutputs(connectedDisplays, currentMode)) {
+                            hideAllExternalOutputs("failed")
+                        }
+                    }
+                }
             }
-            if (externalOutput == null && active) {
-                if (externalOutputDisplay() == null) externalAutoAttemptedFor = -1
+            if (externalOutputs.isEmpty() && active) {
+                if (externalOutputDisplays().isEmpty()) externalAutoAttemptedIds = emptySet()
                 else root?.postDelayed({ restoreExternalDisplayMode("display_connected") }, 800)
             }
             val externalState = externalDisplayDetector.snapshot()
@@ -10326,10 +10534,10 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
             cursor.update(nx.coerceIn(0f, 1f), ny.coerceIn(0f, 1f))
         }
         // External only: the phone shows no desktop, and the system pointer is drawn on the external screen.
-        val output = externalOutput
-        if (output?.mode == "external") cursorView?.alpha = 0f
-        else place(cursorView, regionFor(output?.phoneSurface ?: surfaceView))
-        output?.let { place(externalCursor, regionFor(it.surface)) }
+        val externalOnly = externalOutputs.firstOrNull { it.mode == "external" }
+        if (externalOnly != null) cursorView?.alpha = 0f
+        else place(cursorView, regionFor(externalOutputs.firstOrNull()?.phoneSurface ?: surfaceView))
+        externalOutputs.forEach { output -> place(output.cursor, regionFor(output.surface)) }
     }
 
     private fun toggleDisplayRotation180() {
@@ -12911,7 +13119,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
             // before a separate DesktopActivity can be launched there.
             if (!autoOnlySession) root?.postDelayed({ ensurePhoneControlOnDefaultDisplay() }, 500)
             if (!autoOnlySession) {
-                externalAutoAttemptedFor = -1
+                externalAutoAttemptedIds = emptySet()
                 root?.postDelayed({ restoreExternalDisplayMode("session_started") }, if (externalStartPending) 150L else 1_500L)
             }
             completeStart(
@@ -13443,7 +13651,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         // The car display has its own size; folding or rotating the phone must not resize it.
         if (autoOnlySession) return false
         // Nor does the external screen while it alone shows the desktop.
-        if (externalOutput?.mode == "external") return false
+        if (activeExternalMode() == "external") return false
         val preferences = getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
         val selectedDeviceResolution =
             preferences.getString("flutter.selected_resolution_id", "device") == "device"
@@ -13514,7 +13722,7 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         densityDpi: Int? = null
     ) {
         if (!shouldFollowHostDisplay()) return
-        if (externalOutput?.mode == "external" || externalOutput?.mode == "extend") return
+        if (activeExternalMode() == "external" || activeExternalMode() == "extend") return
         val generation = ++hostReconfigurationGeneration
         root?.postDelayed({
             if (!active || suspendedForLockScreen || generation != hostReconfigurationGeneration ||
@@ -13618,10 +13826,10 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
                 if (!active || plasmaShell == null) return@post
                 stopPlasmaShell(restoreWindows = true)
                 applyWindowManagerSelection("desktop density changed")
-                if (externalOutput?.mode == "extend") applyDesktopOutputs()
+                if (activeExternalMode() == "extend") applyDesktopOutputs()
             }
         }
-        attachExternalMirror()
+        attachExternalMirrors()
         if (sizeChanged) {
             synchronizeDesktopWallpaperDimensions(targetWidth, targetHeight, reason)
             plasmaShell?.onDisplayResized(targetWidth, targetHeight)
@@ -14359,13 +14567,16 @@ class MirrorService : AccessibilityService(), SurfaceHolder.Callback {
         // Prevent surfaceDestroyed() from releasing the mirrored display before
         // WindowManager has removed this host and its gesture registrations.
         surfaceView?.holder?.removeCallback(this)
-        externalOutput?.let { output ->
-            externalOutput = null
+        externalOutputs.toList().forEach { output ->
             output.surface.holder.removeCallback(this)
             output.surface.holder.removeCallback(output)
-            externalBackend.releaseLayer()
+            output.backend.releaseLayer()
             runCatching { output.windowManager.removeView(output.frame) }
         }
+        externalOutputs.clear()
+        externalPhoneSurface = null
+        externalPhoneConfig = null
+        extendedPhoneConfig = null
         // The next session's window is new; a role left from this one would skip shrinking it.
         externalPhoneRole = null
         externalInputDeck = false

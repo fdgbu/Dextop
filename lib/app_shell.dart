@@ -339,10 +339,11 @@ class NativeBridge {
       await channel.invokeMapMethod<String, dynamic>('externalDisplayState') ??
       {};
 
-  /// Shows the desktop on the external screen: "off", "external" or "mirror".
-  Future<String> setExternalDisplay(String mode) async =>
+  /// Shows the desktop on an external screen: "off", "external", "mirror" or "extend".
+  Future<String> setExternalDisplay(String mode, {int? displayId}) async =>
       await channel.invokeMethod<String>('setExternalDisplay', {
         'mode': mode,
+        'displayId': ?displayId,
       }) ??
       'failed';
 
