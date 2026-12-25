@@ -1,0 +1,85 @@
+name: Build Fork APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Analyze, test, and build release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Java
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: 3.47.7
+          cache: true
+
+      - name: Configure Android SDK and Gradle for Linux runner
+        run: |
+          sed -i '/^org\.gradle\.java\.home=/d' android/gradle.properties
+          sed -i 's/-Xmx8G -XX:MaxMetaspaceSize=4G/-Xmx6G -XX:MaxMetaspaceSize=2G/' android/gradle.properties
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Check UI localization
+        run: python3 tool/check_localization.py
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Run Flutter tests
+        run: flutter test
+
+      - name: Run Android unit tests
+        working-directory: android
+        run: ./gradlew :app:testGithubDebugUnitTest :cardex:testDebugUnitTest
+
+      - name: Generate temporary signing key for fork build
+        run: |
+          keytool -genkeypair -v -keystore ci-release.jks -storetype PKCS12 \
+            -alias dextop -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass dextopbuild -keypass dextopbuild \
+            -dname "CN=Dextop, OU=Fork, O=Dextop, L=Local, S=Local, C=US"
+
+      - name: Build ARM64 Release APK
+        env:
+          DEXTOP_KEYSTORE_FILE: ci-release.jks
+          DEXTOP_KEY_ALIAS: dextop
+          DEXTOP_STORE_PASSWORD: dextopbuild
+          DEXTOP_KEY_PASSWORD: dextopbuild
+        run: sh tool/build_release_apk.sh
+
+      - name: Check packaged UI localization
+        run: python3 tool/check_apk_localization.py --app build/app/outputs/flutter-apk/Dextop-v2.0.0.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dextop-fork-apk
+          path: build/app/outputs/flutter-apk/Dextop-v2.0.0.apk
+          if-no-files-found: error
+          retention-days: 14
