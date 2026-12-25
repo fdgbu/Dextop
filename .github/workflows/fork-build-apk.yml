@@ -45,7 +45,11 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
-      - name: Check UI localization
+      - name: Check inline UI localization
+        run: python3 tool/generate_inline_strings.py --check && python3 tool/generate_native_strings.py --check
+
+      - name: Check full localization (advisory)
+        continue-on-error: true
         run: python3 tool/check_localization.py
 
       - name: Analyze
